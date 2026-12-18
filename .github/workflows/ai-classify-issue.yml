@@ -1,0 +1,86 @@
+name: AI Classify New Issues
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  classify:
+    if: ${{ !contains(github.event.issue.labels.*.name, 'report') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Welcome comment and default label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --add-label "needs-analysis"
+          gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body "Cam on ban da tao yeu cau moi. Vui long dien day du **FEAT ID**, **MoSCoW** va **Acceptance Criteria** (Given-When-Then) truoc khi BA review."
+
+      - name: Classify with LLM API (optional)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          LLM_MODEL: "claude-sonnet-4-20250514"
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "Chua cau hinh ANTHROPIC_API_KEY - chi gan nhan mac dinh va comment chao mung."
+            exit 0
+          fi
+
+          PROMPT=$(jq -nr --arg t "$ISSUE_TITLE" --arg b "$ISSUE_BODY" '
+            "Analyze this requirement issue. Return ONLY a raw JSON object with keys: type (need|feat|uc|supl), priority (must|should|could|wont), need_id (01|02|03|null), furps_type (F|U|R|P|S|null).\nTitle: \($t)\nBody: \($b)"
+          ')
+
+          PAYLOAD=$(jq -n --arg model "$LLM_MODEL" --arg prompt "$PROMPT" '{
+            model: $model,
+            max_tokens: 200,
+            messages: [{ role: "user", content: $prompt }]
+          }')
+
+          RESPONSE=$(curl -sS https://api.anthropic.com/v1/messages \
+            -H "x-api-key: $ANTHROPIC_API_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            -H "content-type: application/json" \
+            -d "$PAYLOAD")
+
+          TEXT=$(echo "$RESPONSE" | jq -r '.content[0].text // empty')
+          if [ -z "$TEXT" ]; then
+            echo "API khong tra ve noi dung: $RESPONSE"
+            exit 1
+          fi
+
+          CLEAN_JSON=$(echo "$TEXT" | sed '/^```/d')
+          echo "AI Output: $CLEAN_JSON"
+
+          if ! echo "$CLEAN_JSON" | jq -e . >/dev/null 2>&1; then
+            echo "Phan hoi AI khong phai JSON hop le, bo qua buoc gan nhan tu dong."
+            exit 0
+          fi
+
+          TYPE_VAL=$(echo "$CLEAN_JSON" | jq -r '.type // empty')
+          PRIO_VAL=$(echo "$CLEAN_JSON" | jq -r '.priority // empty')
+          NEED_VAL=$(echo "$CLEAN_JSON" | jq -r '.need_id // empty')
+          FURPS_VAL=$(echo "$CLEAN_JSON" | jq -r '.furps_type // empty')
+
+          LABELS=()
+          case "$TYPE_VAL" in need|feat|uc|supl) LABELS+=("type:$TYPE_VAL");; esac
+          case "$PRIO_VAL" in must|should|could|wont) LABELS+=("moscow:$PRIO_VAL");; esac
+          case "$NEED_VAL" in 01|02|03) LABELS+=("need:$NEED_VAL");; esac
+          case "$FURPS_VAL" in F|U|R|P|S) LABELS+=("furps:$FURPS_VAL");; esac
+
+          if [ "${#LABELS[@]}" -gt 0 ]; then
+            CSV=$(IFS=,; echo "${LABELS[*]}")
+            gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --add-label "$CSV"
+          fi
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body "AI goi y phan loai (can BA review lai): \`$CLEAN_JSON\`"

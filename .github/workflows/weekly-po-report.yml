@@ -1,0 +1,36 @@
+name: Weekly PO Report
+
+on:
+  schedule:
+    - cron: '0 1 * * 1' # 08:00 sang thu Hai (UTC+7)
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate and post weekly report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          DATA=$(gh issue list --repo "$REPO" --state all --limit 200 --json number,title,state,labels,body)
+          TOTAL_UC=$(echo "$DATA" | jq '[.[] | select(any(.labels[]; .name == "type:uc"))] | length')
+          DONE_UC=$(echo "$DATA" | jq '[.[] | select(any(.labels[]; .name == "type:uc") and .state == "CLOSED")] | length')
+          MUST_OPEN=$(echo "$DATA" | jq '[.[] | select(any(.labels[]; .name == "type:uc") and any(.labels[]; .name == "moscow:must") and .state == "OPEN")] | length')
+          ANALYSIS_UC=$(echo "$DATA" | jq '[.[] | select(any(.labels[]; .name == "type:uc") and any(.labels[]; .name == "status:analysis") and .state == "OPEN")] | length')
+          NO_FEAT=$(echo "$DATA" | jq -r '[.[] | select(any(.labels[]; .name == "type:uc") and ((.body // "") | test("FEAT-[0-9]+") | not))] | if length == 0 then "Khong co GAP" else map("- #\(.number): \(.title)") | join("\n") end')
+
+          if [ "$TOTAL_UC" -gt 0 ]; then
+            PCT=$(( DONE_UC * 100 / TOTAL_UC ))
+          else
+            PCT=0
+          fi
+
+          TODAY=$(date -u +%Y-%m-%d)
+          BODY=$(printf "## Bao cao tien do RE tuan (%s)\n\n- Tong so UC: **%s**\n- UC da dong (Closed): **%s** (%s%%)\n- UC Must-have con mo: **%s**\n- UC dang o trang thai Analysis: **%s**\n\n### Canh bao GAP (UC chua nhac den FEAT-xx)\n%s\n\n> PO xem xet cac UC Must-have con mo va cac UC bi ket lau o buoc Analysis.\n" "$TODAY" "$TOTAL_UC" "$DONE_UC" "$PCT" "$MUST_OPEN" "$ANALYSIS_UC" "$NO_FEAT")
+          gh issue create --repo "$REPO" --title "RE Weekly Report - $TODAY" --label "report" --body "$BODY"
